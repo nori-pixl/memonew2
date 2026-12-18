@@ -664,7 +664,7 @@
         <button style="width:100%; padding:10px; margin-bottom:10px;" onclick="addFolder()">＋ 新規フォルダ</button>
         <div id="tree-container"></div>
         <div class="sidebar-badge">
-            <div class="sidebar-badge-text">norimemo</div>
+            <div class="sidebar-badge-text">noripxmemo</div>
             <div class="sidebar-badge-text">V4.5.0 dev</div>
         </div>
     </div>
@@ -977,7 +977,7 @@
         const el = document.getElementById(panelId);
         if (!el || el.ownerDocument !== document) return false;
         let pw = null;
-        try { pw = window.open('', 'norimemo_' + panelId, 'width=' + width + ',height=' + height + ',resizable=yes,scrollbars=yes'); } catch (e) { pw = null; }
+        try { pw = window.open('', 'noripxmemo_' + panelId, 'width=' + width + ',height=' + height + ',resizable=yes,scrollbars=yes'); } catch (e) { pw = null; }
         if (!pw) {
             if (!popupBlockedNotified) {
                 popupBlockedNotified = true;
