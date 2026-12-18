@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VBA IDE（Monaco・色と予測変換をJSONで自作）</title>
+<style>
+:root{--bg:#1b1c20;--pn:#23252a;--fg:#e6e7ea;--mut:#9aa0aa;--ln:#383b42;--ac:#4c8dff}
+*{box-sizing:border-box}html,body{height:100%;margin:0}body{display:flex;flex-direction:column;background:var(--bg);color:var(--fg);font:13px system-ui,"Hiragino Sans","Yu Gothic",sans-serif}
+header{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 10px;background:var(--pn);border-bottom:1px solid var(--ln)}
+header b{margin-right:8px}button{background:#33363d;color:var(--fg);border:1px solid var(--ln);border-radius:5px;padding:5px 11px;font:inherit;cursor:pointer}
+button.p{background:var(--ac);border-color:var(--ac);color:#fff}button.on{background:#3a3f4a}#st{margin-left:auto;color:var(--mut)}#st.ng{color:#f87171}
+#main{flex:1;display:flex;min-height:0}#ed{flex:1;min-width:0}#side{width:400px;display:flex;flex-direction:column;border-left:1px solid var(--ln);background:var(--pn)}
+.tabs{display:flex}.tabs button{flex:1;border-radius:0;border:0;border-bottom:2px solid transparent;background:none}.tabs button.on{border-bottom-color:var(--ac)}
+.pane{flex:1;display:none;flex-direction:column;min-height:0;padding:8px;gap:6px}.pane.on{display:flex}
+textarea,input{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--ln);border-radius:5px;padding:6px;font:13px ui-monospace,Menlo,Consolas,monospace}
+label{color:var(--mut);font-size:12px}pre{flex:1;margin:0;overflow:auto;white-space:pre-wrap;background:var(--bg);border:1px solid var(--ln);border-radius:5px;padding:8px;min-height:60px}
+#cfg{flex:1;min-height:0;border:1px solid var(--ln)}.row{display:flex;gap:6px;flex-wrap:wrap}
+@media(max-width:800px){#main{flex-direction:column}#side{width:auto;height:45%;border-left:0;border-top:1px solid var(--ln)}}
+</style>
+</head>
+<body>
+<header>
+<b>VBA IDE</b>
+<button id="bNew">新規</button><button id="bOpen">開く</button><button id="bSave">保存(.vba)</button><button id="bFmt">整形</button>
+<button id="bRun" class="p">▶ 実行 (Ctrl+Enter)</button>
+<input type="file" id="file" accept=".vba,.bas,.txt" style="display:none">
+<span id="st"></span>
+</header>
+<div id="main">
+<div id="ed"></div>
+<div id="side">
+<div class="tabs"><button id="t1" class="on">実行</button><button id="t2">色・予測変換（JSON）</button></div>
+<div class="pane on" id="p1">
+<label>データ（1行 = 1セル）</label><textarea id="data" rows="6" spellcheck="false">りんご
+みかん
+りんご
+3</textarea>
+<div class="row"><div style="flex:1"><label>動作 (action)</label><input id="act" value="unique"></div><div style="flex:1"><label>オプション (opt)</label><input id="opt"></div></div>
+<label>結果</label><pre id="out"></pre>
+</div>
+<div class="pane" id="p2">
+<label>keywords / control / types / builtins / snippets / words と colors を編集すると自動で反映されます</label>
+<div id="cfg"></div>
+<div class="row"><button id="cApply">適用</button><button id="cReset">初期値に戻す</button><button id="cSave">JSON保存</button><button id="cLoad">JSON読込</button></div>
+<input type="file" id="cfile" accept=".json,application/json" style="display:none">
+</div>
+</div>
+</div>
+<script>
+// VBA風サブセット用インタプリタ（eval / new Function を一切使わない）
+// CSP の 'unsafe-eval' なしで動く。使い方:
+//   const fn = compileVBA(vbaSourceText);
+//   fn(range2D, "join", ",")   // range2D は [[a],[b],[c]] のような行列
+(function (global) {
+  'use strict';
+
+  // ---------- 字句解析 ----------
+  function tokenize(line) {
+    const t = []; let i = 0;
+    while (i < line.length) {
+      const c = line[i];
+      if (c === ' ' || c === '\t' || c === '\r' || c === '\u3000') { i++; continue; }
+      if (c === "'") break;                       // コメント
+      if (c === '"') {                            // 文字列（"" は " のエスケープ）
+        let s = ''; i++;
+        while (i < line.length) {
+          if (line[i] === '"') { if (line[i + 1] === '"') { s += '"'; i += 2; continue; } break; }
+          s += line[i++];
+        }
+        i++; t.push({ k: 's', v: s }); continue;
+      }
+      const rest = line.slice(i);
+      let m = /^\d+(\.\d+)?/.exec(rest);
+      if (m) { t.push({ k: 'n', v: parseFloat(m[0]) }); i += m[0].length; continue; }
+      m = /^[\p{L}_][\p{L}\p{N}_]*/u.exec(rest);
+      if (m) { t.push({ k: 'id', v: m[0], l: m[0].toLowerCase() }); i += m[0].length; continue; }
+      m = /^(<>|<=|>=)/.exec(rest);
+      if (m) { t.push({ k: 'op', v: m[0] }); i += 2; continue; }
+      t.push({ k: 'op', v: c }); i++;
+    }
+    return t;
+  }
+
+  // ---------- 構文解析 ----------
+  function Parser(toks) { this.t = toks; this.p = 0; }
+  Parser.prototype = {
+    peek() { return this.t[this.p]; },
+    next() { return this.t[this.p++]; },
+    isKw(w) { const x = this.peek(); return x && x.k === 'id' && x.l === w; },
+    isOp(o) { const x = this.peek(); return x && x.k === 'op' && x.v === o; },
+    eatKw(w) { if (this.isKw(w)) { this.p++; return true; } return false; },
+    eatOp(o) { if (this.isOp(o)) { this.p++; return true; } return false; },
+    expectOp(o) { if (!this.eatOp(o)) throw new Error('構文エラー: "' + o + '" が必要です'); },
+    done() { return this.p >= this.t.length; },
+
+    expr() { return this.or(); },
+    or() { let l = this.and(); while (this.eatKw('or')) l = { t: 'bin', o: 'or', l, r: this.and() }; return l; },
+    and() { let l = this.not(); while (this.eatKw('and')) l = { t: 'bin', o: 'and', l, r: this.not() }; return l; },
+    not() { if (this.eatKw('not')) return { t: 'not', e: this.not() }; return this.cmp(); },
+    cmp() {
+      let l = this.cat();
+      for (;;) {
+        const x = this.peek();
+        if (x && x.k === 'op' && ['=', '<>', '<', '>', '<=', '>='].includes(x.v)) {
+          this.p++; l = { t: 'bin', o: x.v, l, r: this.cat() };
+        } else return l;
+      }
+    },
+    cat() { let l = this.add(); while (this.eatOp('&')) l = { t: 'bin', o: '&', l, r: this.add() }; return l; },
+    add() {
+      let l = this.mul();
+      for (;;) {
+        if (this.isOp('+') || this.isOp('-')) { const o = this.next().v; l = { t: 'bin', o, l, r: this.mul() }; }
+        else return l;
+      }
+    },
+    mul() {
+      let l = this.unary();
+      for (;;) {
+        if (this.isOp('*') || this.isOp('/')) { const o = this.next().v; l = { t: 'bin', o, l, r: this.unary() }; }
+        else if (this.eatKw('mod')) l = { t: 'bin', o: 'mod', l, r: this.unary() };
+        else return l;
+      }
+    },
+    unary() { if (this.eatOp('-')) return { t: 'neg', e: this.unary() }; return this.primary(); },
+    primary() {
+      const x = this.next();
+      if (!x) throw new Error('構文エラー: 式が途中で終わっています');
+      if (x.k === 'n' || x.k === 's') return { t: 'lit', v: x.v };
+      if (x.k === 'op' && x.v === '(') { const e = this.expr(); this.expectOp(')'); return e; }
+      if (x.k === 'id') {
+        if (x.l === 'true') return { t: 'lit', v: true };
+        if (x.l === 'false') return { t: 'lit', v: false };
+        let name = x.l;
+        while (this.isOp('.')) { this.p++; name += '.' + this.next().l; }   // Application.Transpose / rng.Value
+        if (this.eatOp('(')) {
+          const args = [];
+          if (!this.isOp(')')) { do { args.push(this.expr()); } while (this.eatOp(',')); }
+          this.expectOp(')');
+          return { t: 'call', n: name, a: args };
+        }
+        return { t: 'var', n: name };
+      }
+      throw new Error('構文エラー: 想定外の記号 ' + x.v);
+    }
+  };
+
+  function parseProgram(src) {
+    const lines = src.split(/\r?\n/).map(tokenize).filter(t => t.length);
+    let pos = 0;
+    const first = (ts) => (ts[0] && ts[0].k === 'id') ? ts[0].l : '';
+
+    function block(stops) {
+      const out = [];
+      while (pos < lines.length) {
+        const ts = lines[pos], w = first(ts);
+        if (stops.includes(w === 'end' ? 'end ' + (ts[1] ? ts[1].l : '') : w)) return out;
+        pos++;
+        out.push(stmt(ts, w));
+      }
+      return out;
+    }
+
+    function simple(ts) {
+      const w = first(ts);
+      if (w === 'exit') return { t: 'exit', w: ts[1].l };
+      if (w === 'redim') {
+        const p = new Parser(ts); p.next(); p.eatKw('preserve');
+        const name = p.next().l; p.expectOp('(');
+        let lo = p.expr(), hi = lo;
+        if (p.eatKw('to')) hi = p.expr();
+        p.expectOp(')');
+        return { t: 'redim', n: name, hi };
+      }
+      const p = new Parser(ts);
+      const lhs = p.primary();
+      p.expectOp('=');
+      return { t: 'assign', lhs, rhs: p.expr() };
+    }
+
+    function stmt(ts, w) {
+      if (w === 'dim') return { t: 'nop' };
+      if (w === 'if') {
+        const branches = []; let elseB = null;
+        const p = new Parser(ts); p.next();
+        let cond = p.expr(); if (!p.eatKw('then')) throw new Error('If に Then がありません');
+        if (!p.done()) return { t: 'if', br: [[cond, [simple(ts.slice(p.p))]]], el: null }; // 1行If
+        branches.push([cond, block(['elseif', 'else', 'end if'])]);
+        for (;;) {
+          const t2 = lines[pos++], w2 = first(t2);
+          if (w2 === 'end') break;
+          if (w2 === 'else') { elseB = block(['end if']); continue; }
+          const q = new Parser(t2); q.next(); const c2 = q.expr(); q.eatKw('then');
+          branches.push([c2, block(['elseif', 'else', 'end if'])]);
+        }
+        return { t: 'if', br: branches, el: elseB };
+      }
+      if (w === 'for') {
+        const p = new Parser(ts); p.next();
+        const v = p.next().l; p.expectOp('=');
+        const from = p.expr(); if (!p.eatKw('to')) throw new Error('For に To がありません');
+        const to = p.expr(); const step = p.eatKw('step') ? p.expr() : { t: 'lit', v: 1 };
+        const body = block(['next']); pos++;      // Next 行を読み飛ばす
+        return { t: 'for', v, from, to, step, body };
+      }
+      return simple(ts);
+    }
+
+    // 関数ヘッダ
+    const head = lines[pos++];
+    const hi = head.findIndex(x => x.k === 'id' && x.l === 'function');
+    const fname = head[hi + 1].l;
+    const params = []; let depth = 0, cur = [];
+    for (let i = hi + 3; i < head.length; i++) {
+      const x = head[i];
+      if (x.k === 'op' && x.v === ')' && depth === 0) { params.push(cur); break; }
+      if (x.k === 'op' && x.v === ',') { params.push(cur); cur = []; continue; }
+      cur.push(x);
+    }
+    const ps = params.filter(c => c.length).map(c => {
+      const c2 = c.filter(x => !(x.k === 'id' && ['optional', 'byval', 'byref'].includes(x.l)));
+      const eq = c2.findIndex(x => x.k === 'op' && x.v === '=');
+      return { n: c2[0].l, def: eq >= 0 ? c2[eq + 1].v : undefined };
+    });
+    const body = block(['end function']);
+    return { fname, ps, body };
+  }
+
+  // ---------- 実行 ----------
+  const eq = (a, b) => {
+    if (a == null) a = ''; if (b == null) b = '';
+    return typeof a === typeof b ? a === b : String(a) === String(b);
+  };
+  const cmpv = (a, b) => (typeof a === 'number' && typeof b === 'number') ? a - b
+    : String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
+
+  const BUILTIN = {
+    ubound: (a, d) => (d === 2 ? a[1].length - 1 : a.length - 1),
+    instr: (a, b) => String(a).indexOf(String(b)) + 1,
+    isnumeric: (x) => typeof x !== 'boolean' && x !== '' && x != null && !isNaN(Number(x)),
+    len: (x) => String(x).length,
+    mid: (s, st, n) => String(s).substr(st - 1, n === undefined ? undefined : n),
+    left: (s, n) => String(s).slice(0, n),
+    right: (s, n) => n <= 0 ? '' : String(s).slice(-n),
+    'application.transpose': (a) => a.slice(1)
+  };
+
+  function run(ast, args) {
+    const env = Object.create(null);
+    ast.ps.forEach((p, i) => { env[p.n] = args[i] === undefined ? p.def : args[i]; });
+    if (ast.ps[0]) env[ast.ps[0].n + '.value'] = args[0];
+
+    function ev(n) {
+      switch (n.t) {
+        case 'lit': return n.v;
+        case 'var': { const v = env[n.n]; return v === undefined ? '' : v; }
+        case 'neg': return -ev(n.e);
+        case 'not': return !ev(n.e);
+        case 'call': {
+          const a = n.a.map(ev);
+          if (BUILTIN[n.n]) return BUILTIN[n.n].apply(null, a);
+          const arr = env[n.n];
+          if (!Array.isArray(arr)) throw new Error('未定義の関数/配列: ' + n.n);
+          return a.length === 2 ? arr[a[0]][a[1]] : arr[a[0]];
+        }
+        case 'bin': {
+          if (n.o === 'or') return ev(n.l) || ev(n.r);
+          if (n.o === 'and') return ev(n.l) && ev(n.r);
+          const l = ev(n.l), r = ev(n.r);
+          switch (n.o) {
+            case '=': return eq(l, r);
+            case '<>': return !eq(l, r);
+            case '<': return cmpv(l, r) < 0;
+            case '>': return cmpv(l, r) > 0;
+            case '<=': return cmpv(l, r) <= 0;
+            case '>=': return cmpv(l, r) >= 0;
+            case '&': return String(l == null ? '' : l) + String(r == null ? '' : r);
+            case '+': return (typeof l === 'string' && typeof r === 'string') ? l + r : Number(l) + Number(r);
+            case '-': return Number(l) - Number(r);
+            case '*': return Number(l) * Number(r);
+            case '/': return Number(l) / Number(r);
+            case 'mod': return Number(l) % Number(r);
+          }
+        }
+      }
+      throw new Error('未対応の式');
+    }
+
+    // 戻り値: undefined=続行 / 'for' = Exit For / 'function' = Exit Function
+    function exec(list) {
+      for (const s of list) {
+        switch (s.t) {
+          case 'nop': break;
+          case 'assign':
+            if (s.lhs.t === 'var') env[s.lhs.n] = ev(s.rhs);
+            else {
+              const a = s.lhs.a.map(ev), arr = env[s.lhs.n];
+              if (a.length === 2) arr[a[0]][a[1]] = ev(s.rhs); else arr[a[0]] = ev(s.rhs);
+            }
+            break;
+          case 'redim': {
+            const hi = ev(s.hi), old = env[s.n];
+            const arr = Array.isArray(old) ? old : [];
+            arr.length = hi + 1; env[s.n] = arr; break;
+          }
+          case 'if': {
+            let hit = false;
+            for (const [c, b] of s.br) if (ev(c)) { hit = true; const r = exec(b); if (r) return r; break; }
+            if (!hit && s.el) { const r = exec(s.el); if (r) return r; }
+            break;
+          }
+          case 'for': {
+            const to = ev(s.to), st = ev(s.step);
+            for (env[s.v] = ev(s.from); st > 0 ? env[s.v] <= to : env[s.v] >= to; env[s.v] += st) {
+              const r = exec(s.body);
+              if (r === 'for') break;
+              if (r) return r;
+            }
+            break;
+          }
+          case 'exit': return s.w;
+        }
+      }
+    }
+    exec(ast.body);
+    const out = env[ast.fname];
+    return out === undefined ? '' : out;
+  }
+
+  // 0始まりの行列 → VBA風の1始まり行列
+  const toVBA = (rows) => { const d = [null]; rows.forEach(r => d.push([null].concat(r))); return d; };
+
+  global.compileVBA = function (src) {
+    const ast = parseProgram(src);
+    return function (range /* 2D配列 */, ...rest) {
+      return run(ast, [toVBA(range)].concat(rest));
+    };
+  };
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
+<script>
+const SAMPLE = "' Usage: =JS(A1:A5, \"join\", \",\")\nPublic Function JS(rng As Range, action As String, Optional opt As Variant = \"\") As Variant\n    Dim data As Variant\n    Dim res() As Variant\n    Dim i As Long\n    Dim maxRow As Long\n    Dim cnt As Long\n    Dim txt As String\n    Dim isDup As Boolean\n    Dim j As Long\n\n    data = rng.Value\n    maxRow = UBound(data, 1)\n    cnt = 0\n\n    ' 1. Join text\n    If action = \"join\" Or action = \"つなぐ\" Then\n        If opt = \"\" Then opt = \",\"\n        txt = \"\"\n        For i = 1 To maxRow\n            If data(i, 1) <> \"\" Then\n                If txt <> \"\" Then\n                    txt = txt & opt\n                End If\n                txt = txt & data(i, 1)\n            End If\n        Next i\n        JS = txt\n        Exit Function\n    End If\n\n    ' 2. Filter text\n    If action = \"filter\" Or action = \"絞る\" Then\n        For i = 1 To maxRow\n            If InStr(data(i, 1), opt) > 0 Then\n                cnt = cnt + 1\n                ReDim Preserve res(1 To cnt)\n                res(cnt) = data(i, 1)\n            End If\n        Next i\n        If cnt = 0 Then\n            JS = \"\"\n        Else\n            JS = Application.Transpose(res)\n        End If\n        Exit Function\n    End If\n\n    ' 3. Map (Multiply numbers)\n    If action = \"map\" Or action = \"掛ける\" Then\n        If IsNumeric(opt) = False Then opt = 1\n        For i = 1 To maxRow\n            If data(i, 1) <> \"\" And IsNumeric(data(i, 1)) = True Then\n                cnt = cnt + 1\n                ReDim Preserve res(1 To cnt)\n                res(cnt) = data(i, 1) * opt\n            End If\n        Next i\n        If cnt = 0 Then\n            JS = \"\"\n        Else\n            JS = Application.Transpose(res)\n        End If\n        Exit Function\n    End If\n\n    ' 4. Unique (Remove duplicates using basic loop)\n    If action = \"unique\" Or action = \"重複削除\" Then\n        For i = 1 To maxRow\n            If data(i, 1) <> \"\" Then\n                isDup = False\n                For j = 1 To cnt\n                    If res(j) = data(i, 1) Then\n                        isDup = True\n                        Exit For\n                    End If\n                Next j\n                If isDup = False Then\n                    cnt = cnt + 1\n                    ReDim Preserve res(1 To cnt)\n                    res(cnt) = data(i, 1)\n                End If\n            End If\n        Next i\n        If cnt = 0 Then\n            JS = \"\"\n        Else\n            JS = Application.Transpose(res)\n        End If\n        Exit Function\n    End If\n\n    ' Error\n    JS = \"指定エラー\"\nEnd Function\n";
+const BASES = ['lib/monaco-editor/min/vs', 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs'];
+const LS_CFG = 'vba_ide_cfg_v1', LS_SRC = 'vba_ide_src_v1';
+const $ = id => document.getElementById(id);
+
+/* ===== 初期設定JSON（色・キーワード・予測変換はすべてここ） ===== */
+const DEFAULT_CFG = {
+  control: ['If','Then','Else','ElseIf','End','For','To','Next','Step','Exit','Do','Loop','While','Wend','Select','Case'],
+  keywords: ['Public','Private','Function','Sub','Dim','As','ReDim','Preserve','Optional','ByVal','ByRef','Or','And','Not','Mod','True','False','Set','Let','Const'],
+  types: ['Long','Integer','String','Double','Boolean','Variant','Range','Object','Date','Single','Byte'],
+  builtins: [
+    { name: 'UBound', detail: 'UBound(配列, 次元)', doc: '配列の最大の添字。UBound(data, 1) で行数。', insert: 'UBound(${1:data}, ${2:1})' },
+    { name: 'InStr', detail: 'InStr(対象, 探す文字)', doc: '見つかった位置(1始まり)。無ければ0。', insert: 'InStr(${1:text}, ${2:"a"})' },
+    { name: 'IsNumeric', detail: 'IsNumeric(値)', doc: '数値として扱えるか。', insert: 'IsNumeric(${1:value})' },
+    { name: 'Len', detail: 'Len(文字列)', doc: '文字数。', insert: 'Len(${1:text})' },
+    { name: 'Mid', detail: 'Mid(文字列, 開始, 長さ)', doc: '文字列の一部。開始は1始まり。', insert: 'Mid(${1:text}, ${2:1}, ${3:1})' },
+    { name: 'Left', detail: 'Left(文字列, 長さ)', doc: '先頭から指定文字数。', insert: 'Left(${1:text}, ${2:1})' },
+    { name: 'Right', detail: 'Right(文字列, 長さ)', doc: '末尾から指定文字数。', insert: 'Right(${1:text}, ${2:1})' },
+    { name: 'Application.Transpose', detail: 'Application.Transpose(配列)', doc: '結果を縦並び（1行1要素）で返す。', insert: 'Application.Transpose(${1:res})' }
+  ],
+  snippets: [
+    { label: 'fn 関数の雛形', detail: '#関数 の基本形', insert: 'Public Function ${1:名前}(rng As Range, action As String, Optional opt As Variant = "") As Variant\n    Dim data As Variant\n    Dim i As Long\n    data = rng.Value\n    $0\nEnd Function' },
+    { label: 'if ブロック', detail: 'If ... Then ... End If', insert: 'If ${1:条件} Then\n    $0\nEnd If' },
+    { label: 'ifelse ブロック', detail: 'If / Else', insert: 'If ${1:条件} Then\n    $2\nElse\n    $0\nEnd If' },
+    { label: 'for ループ', detail: 'For i = 1 To ...', insert: 'For ${1:i} = 1 To ${2:UBound(data, 1)}\n    $0\nNext ${1:i}' },
+    { label: 'redim 配列を広げる', detail: 'ReDim Preserve', insert: 'cnt = cnt + 1\nReDim Preserve ${1:res}(1 To cnt)\n${1:res}(cnt) = ${0:data(i, 1)}' }
+  ],
+  words: ['指定エラー', 'join', 'filter', 'map', 'unique', 'つなぐ', '絞る', '掛ける', '重複削除'],
+  colors: {
+    base: 'vs-dark',
+    tokens: { keyword: '#569cd6', control: '#c586c0', type: '#4ec9b0', builtin: '#dcdcaa', string: '#ce9178', comment: '#6a9955', number: '#b5cea8', operator: '#d4d4d4', identifier: '#9cdcfe' },
+    editor: { 'editor.background': '#1b1c20', 'editor.foreground': '#d4d4d4', 'editorLineNumber.foreground': '#5c6370', 'editor.lineHighlightBackground': '#25272d', 'editorCursor.foreground': '#ffffff' }
+  }
+};
+
+const mergeCfg = u => {
+  const d = JSON.parse(JSON.stringify(DEFAULT_CFG)), o = Object.assign(d, u || {});
+  o.colors = Object.assign({}, DEFAULT_CFG.colors, (u && u.colors) || {});
+  o.colors.tokens = Object.assign({}, DEFAULT_CFG.colors.tokens, (u && u.colors && u.colors.tokens) || {});
+  ['control','keywords','types','builtins','snippets','words'].forEach(k => { if (!Array.isArray(o[k])) o[k] = DEFAULT_CFG[k]; });
+  return o;
+};
+
+/* ===== 整形（インデント直し） ===== */
+function reindent(text) {
+  let lv = 0;
+  return text.split('\n').map(l => {
+    const t = l.trim(); if (!t) return '';
+    if (/^(End\s|Next\b|Loop\b|Wend\b|Else\b|ElseIf\b)/i.test(t)) lv = Math.max(0, lv - 1);
+    const out = '    '.repeat(lv) + t;
+    if (/^(Public\s+|Private\s+)?(Function|Sub)\b/i.test(t) || /^(For|Do|While|With|Select)\b/i.test(t) || /^(If|ElseIf)\b.*\bThen\s*('.*)?$/i.test(t) || /^Else\s*('.*)?$/i.test(t)) lv++;
+    return out;
+  }).join('\n');
+}
+
+/* ===== Monaco の読み込み（ローカル → CDN の順） ===== */
+const loadScript = u => new Promise((ok, ng) => { const s = document.createElement('script'); s.src = u; s.onload = ok; s.onerror = () => ng(new Error(u)); document.head.appendChild(s); });
+async function loadMonaco() {
+  for (const b of BASES) {
+    try {
+      await loadScript(b + '/loader.js');
+      const abs = new URL(b, location.href).href;
+      self.MonacoEnvironment = { getWorkerUrl: () => URL.createObjectURL(new Blob(['self.MonacoEnvironment={baseUrl:"' + abs.replace(/vs$/, '') + '"};importScripts("' + abs + '/base/worker/workerMain.js");'], { type: 'text/javascript' })) };
+      require.config({ paths: { vs: abs } });
+      await new Promise((ok, ng) => require(['vs/editor/editor.main'], ok, ng));
+      return;
+    } catch (e) { /* 次の候補へ */ }
+  }
+  throw new Error('Monaco を読み込めませんでした（lib/monaco-editor か ネット接続を確認）');
+}
+
+function say(msg, ng) { const s = $('st'); s.textContent = msg; s.className = ng ? 'ng' : ''; }
+const hex = c => String(c || '').replace('#', '');
+
+loadMonaco().then(() => {
+  monaco.languages.register({ id: 'vba', aliases: ['VBA'], extensions: ['.vba', '.bas'] });
+  monaco.languages.setLanguageConfiguration('vba', {
+    comments: { lineComment: "'" },
+    brackets: [['(', ')']],
+    autoClosingPairs: [{ open: '(', close: ')' }, { open: '"', close: '"', notIn: ['string', 'comment'] }],
+    surroundingPairs: [{ open: '(', close: ')' }, { open: '"', close: '"' }],
+    wordPattern: /[a-zA-Z_\u00C0-\uFFFF][\w\u00C0-\uFFFF]*/g,
+    indentationRules: {
+      increaseIndentPattern: /^\s*((Public\s+|Private\s+)?(Function|Sub)\b|(For|Do|While|With|Select)\b|(If|ElseIf)\b.*\bThen\s*('.*)?$|Else\s*('.*)?$).*$/i,
+      decreaseIndentPattern: /^\s*(End\s|Next\b|Loop\b|Wend\b|Else\b|ElseIf\b)/i
+    }
+  });
+
+  let disposables = [], cfg = mergeCfg(null);
+
+  function applyCfg(user) {
+    cfg = mergeCfg(user);
+    disposables.forEach(d => d.dispose()); disposables = [];
+    // 1) 色分け（トークナイザ）
+    disposables.push(monaco.languages.setMonarchTokensProvider('vba', {
+      ignoreCase: true, defaultToken: '',
+      control: cfg.control, keywords: cfg.keywords, types: cfg.types, builtins: cfg.builtins.map(b => b.name),
+      tokenizer: {
+        root: [
+          [/'.*$/, 'comment'], [/\bRem\b.*$/, 'comment'],
+          [/"/, { token: 'string', next: '@str' }],
+          [/\d+(\.\d+)?/, 'number'], [/[<>=]+|[-+*\/&^]/, 'operator'],
+          [/[a-zA-Z_\u00C0-\uFFFF][\w\u00C0-\uFFFF]*/, { cases: { '@control': 'keyword.control', '@keywords': 'keyword', '@types': 'type', '@builtins': 'support.function', '@default': 'identifier' } }]
+        ],
+        str: [[/[^"]+/, 'string'], [/""/, 'string'], [/"/, { token: 'string', next: '@pop' }]]
+      }
+    }));
+    // 2) 色（テーマ）
+    const t = cfg.colors.tokens;
+    monaco.editor.defineTheme('vba-custom', {
+      base: cfg.colors.base || 'vs-dark', inherit: true,
+      rules: [
+        { token: 'keyword', foreground: hex(t.keyword) }, { token: 'keyword.control', foreground: hex(t.control) },
+        { token: 'type', foreground: hex(t.type) }, { token: 'support.function', foreground: hex(t.builtin) },
+        { token: 'string', foreground: hex(t.string) }, { token: 'comment', foreground: hex(t.comment), fontStyle: 'italic' },
+        { token: 'number', foreground: hex(t.number) }, { token: 'operator', foreground: hex(t.operator) }, { token: 'identifier', foreground: hex(t.identifier) }
+      ],
+      colors: cfg.colors.editor || {}
+    });
+    monaco.editor.setTheme('vba-custom');
+    // 3) 予測変換
+    const K = monaco.languages.CompletionItemKind, SN = monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet;
+    disposables.push(monaco.languages.registerCompletionItemProvider('vba', {
+      provideCompletionItems(model, pos) {
+        const w = model.getWordUntilPosition(pos);
+        const range = { startLineNumber: pos.lineNumber, endLineNumber: pos.lineNumber, startColumn: w.startColumn, endColumn: w.endColumn };
+        const seen = new Set(), out = [];
+        const add = (label, kind, extra) => { const k = label.toLowerCase(); if (seen.has(k)) return; seen.add(k); out.push(Object.assign({ label, kind, range, insertText: label }, extra)); };
+        cfg.snippets.forEach(s => add(s.label, K.Snippet, { insertText: s.insert, insertTextRules: SN, detail: s.detail || 'スニペット', documentation: s.doc, filterText: s.label }));
+        cfg.builtins.forEach(b => add(b.name, K.Function, { insertText: b.insert || b.name, insertTextRules: SN, detail: b.detail, documentation: b.doc }));
+        cfg.control.concat(cfg.keywords).forEach(k => add(k, K.Keyword));
+        cfg.types.forEach(k => add(k, K.Class));
+        cfg.words.forEach(k => add(String(k), K.Text, { detail: '自作' }));
+        const re = /[a-zA-Z_\u00C0-\uFFFF][\w\u00C0-\uFFFF]*/g, txt = model.getValue(); let m;
+        while ((m = re.exec(txt))) if (m[0].length > 2) add(m[0], K.Variable, { detail: 'このファイル' });
+        return { suggestions: out };
+      }
+    }));
+    // 4) ホバー説明
+    disposables.push(monaco.languages.registerHoverProvider('vba', {
+      provideHover(model, pos) {
+        const w = model.getWordAtPosition(pos); if (!w) return null;
+        const b = cfg.builtins.find(x => x.name.toLowerCase() === w.word.toLowerCase()); if (!b) return null;
+        return { range: new monaco.Range(pos.lineNumber, w.startColumn, pos.lineNumber, w.endColumn), contents: [{ value: '**' + (b.detail || b.name) + '**' }, { value: b.doc || '' }] };
+      }
+    }));
+  }
+
+  /* 設定を読み込み → エディタ作成 */
+  let saved = null; try { saved = JSON.parse(localStorage.getItem(LS_CFG) || 'null'); } catch (e) {}
+  applyCfg(saved);
+  const ed = monaco.editor.create($('ed'), { value: localStorage.getItem(LS_SRC) || SAMPLE, language: 'vba', theme: 'vba-custom', automaticLayout: true, fontSize: 14, minimap: { enabled: false }, quickSuggestions: { other: true, comments: false, strings: false }, wordBasedSuggestions: 'off', tabSize: 4, insertSpaces: true });
+  const cfgEd = monaco.editor.create($('cfg'), { value: JSON.stringify(saved ? mergeCfg(saved) : DEFAULT_CFG, null, 2), language: 'json', theme: 'vba-custom', automaticLayout: true, fontSize: 12, minimap: { enabled: false }, wordWrap: 'on' });
+
+  /* JSON → 反映 */
+  let tm;
+  function pushCfg(manual) {
+    try {
+      const u = JSON.parse(cfgEd.getValue());
+      applyCfg(u); localStorage.setItem(LS_CFG, JSON.stringify(u));
+      say(manual ? '設定を適用しました' : '', false);
+    } catch (e) { say('JSONエラー: ' + e.message, true); }
+  }
+  cfgEd.onDidChangeModelContent(() => { clearTimeout(tm); tm = setTimeout(() => pushCfg(false), 700); });
+  $('cApply').onclick = () => pushCfg(true);
+  $('cReset').onclick = () => { cfgEd.setValue(JSON.stringify(DEFAULT_CFG, null, 2)); pushCfg(true); };
+  $('cSave').onclick = () => download('vba-ide-config.json', cfgEd.getValue(), 'application/json');
+  $('cLoad').onclick = () => $('cfile').click();
+  $('cfile').onchange = async e => { const f = e.target.files[0]; if (f) { cfgEd.setValue(await f.text()); pushCfg(true); } e.target.value = ''; };
+
+  /* ファイル操作 */
+  function download(name, text, type) {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: type || 'text/plain' })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+  let st; ed.onDidChangeModelContent(() => { clearTimeout(st); st = setTimeout(() => localStorage.setItem(LS_SRC, ed.getValue()), 500); });
+  $('bNew').onclick = () => { if (confirm('新しい関数の雛形にします。今の内容は消えます。')) ed.setValue('Public Function 名前(rng As Range, action As String, Optional opt As Variant = "") As Variant\n    Dim data As Variant\n    data = rng.Value\n    名前 = ""\nEnd Function\n'); };
+  $('bOpen').onclick = () => $('file').click();
+  $('file').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    const buf = await f.arrayBuffer(); let t = new TextDecoder('utf-8').decode(buf);
+    if (t.includes('\uFFFD')) t = new TextDecoder('shift_jis').decode(buf);   // Excel由来のShift_JIS対策
+    ed.setValue(t); e.target.value = ''; say(f.name + ' を開きました');
+  };
+  $('bSave').onclick = () => { const m = /Function\s+([^\s(]+)/i.exec(ed.getValue()); download((m ? m[1] : 'function') + '.vba', ed.getValue()); };
+  $('bFmt').onclick = () => { ed.executeEdits('fmt', [{ range: ed.getModel().getFullModelRange(), text: reindent(ed.getValue()) }]); ed.pushUndoStop(); say('整形しました'); };
+
+  /* 実行（evalなしの自前インタプリタ） */
+  function run() {
+    try {
+      const fn = compileVBA(ed.getValue());
+      const cells = $('data').value.split(/\r?\n/).map(s => (s.trim() !== '' && !isNaN(Number(s))) ? Number(s) : s);
+      const out = fn(cells.map(c => [c]), $('act').value, $('opt').value);
+      $('out').textContent = Array.isArray(out) ? out.map((v, i) => 'A' + (i + 1) + ': ' + v).join('\n') : String(out);
+      say('');
+    } catch (e) { $('out').textContent = 'エラー: ' + e.message; say('実行エラー', true); }
+  }
+  $('bRun').onclick = run;
+  ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, run);
+
+  /* タブ */
+  const tab = n => { [1, 2].forEach(i => { $('t' + i).classList.toggle('on', i === n); $('p' + i).classList.toggle('on', i === n); }); };
+  $('t1').onclick = () => tab(1); $('t2').onclick = () => tab(2);
+  say('準備完了');
+}).catch(e => say(e.message, true));
+</script>
+</body>
+</html>
