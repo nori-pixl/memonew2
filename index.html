@@ -700,7 +700,7 @@
         <button style="width:100%; padding:10px; margin-bottom:10px;" onclick="addFolder()">＋ 新規フォルダ</button>
         <div id="tree-container"></div>
         <div class="sidebar-badge">
-            <div class="sidebar-badge-text">norimemo</div>
+            <div class="sidebar-badge-text">noripxmemo</div>
             <div class="sidebar-badge-text">V4.2.2</div>
         </div>
     </div>
@@ -2377,7 +2377,7 @@
         const el = document.getElementById(panelId);
         if (!el || el.ownerDocument !== document) return false;
         let pw = null;
-        try { pw = window.open('', 'norimemo_' + panelId, popupFeatures(width, height, { align: PANEL_RIGHT[panelId] ? 'right' : 'center' })); } catch (e) { pw = null; }
+        try { pw = window.open('', 'noripxmemo_' + panelId, popupFeatures(width, height, { align: PANEL_RIGHT[panelId] ? 'right' : 'center' })); } catch (e) { pw = null; }
         if (!pw) {
             if (!popupBlockedNotified) {
                 popupBlockedNotified = true;
@@ -7865,7 +7865,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_i
   }, { passive: true });
 
   /* ☰ボタンの動作を設定で切り替える：通常モード（サイドバー）／ファイル（全画面のカード一覧） */
-  var MODE_KEY = 'norimemo_cv_hamburger_mode_v1';
+  var MODE_KEY = 'noripxmemo_cv_hamburger_mode_v1';
   function fileMode() { return localStorage.getItem(MODE_KEY) === 'card' ? 'card' : 'sidebar'; }
   var hb = document.querySelector('.toolbar button[onclick*="toggleSidebar"]');
   if (hb) {
@@ -7889,7 +7889,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_i
 /* ===== カレンダー（calendar.html をベースに、メモ帳の見た目へ改造）。日付ごとにメモを入れられる ===== */
 (function () {
   if (window.openCalendar) return;
-  var KEY = 'norimemo_calendar_v1', BTN_KEY = 'norimemo_cal_btn_v1';
+  var KEY = 'noripxmemo_calendar_v1', BTN_KEY = 'noripxmemo_cal_btn_v1';
   var WD = ['日', '月', '火', '水', '木', '金', '土'];
   function load() { try { return JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) { return {}; } }
   function store(d) { localStorage.setItem(KEY, JSON.stringify(d)); }
@@ -8054,7 +8054,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_i
 <script>
 /* ===== 右手モード：サイドバー・全画面表示・カレンダーを右からスライドさせ、☰と保存も入れ替え、閉じる側のレイアウト／スワイプも左右逆にする。設定でON/OFF ===== */
 (function () {
-  var KEY = 'norimemo_righthand_v1';
+  var KEY = 'noripxmemo_righthand_v1';
   function on() { return localStorage.getItem(KEY) === '1'; }
   var st = document.createElement('style');
   st.textContent =
@@ -8085,7 +8085,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>, @builtin(local_invocation_i
 <script>
 /* ===== ジェスチャー機能：1・2・3本指 × 上下左右スライド（12種類）に、メニューの機能を割り当てる。設定の「ジェスチャー設定」から変更 ===== */
 (function () {
-  var KEY = 'norimemo_gestures_v1';
+  var KEY = 'noripxmemo_gestures_v1';
   function C(name) { var a = Array.prototype.slice.call(arguments, 1); return function () { var f = window[name]; if (typeof f === 'function') return f.apply(window, a); }; }
   function calToggle() { var o = document.getElementById('cal-ov'); if (o && o.classList.contains('show')) { if (window.closeCalendar) window.closeCalendar(); } else if (window.openCalendar) window.openCalendar(); }
   function sortCycle() { var m = ['name', 'updated', 'tags'], c = (window.appSettings && appSettings.sortBy) || 'name'; window.setSortBy(m[(m.indexOf(c) + 1) % m.length]); }
