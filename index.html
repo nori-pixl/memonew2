@@ -268,6 +268,8 @@
             padding: 6px; gap: 4px; align-items: center;
         }
         .floating-input-box.show { display: flex; }
+        .floating-input-box input { min-width: 0; flex: 1; }
+        @media (max-width: 600px) { .floating-input-box { left: 4px; right: 4px; } .floating-input-box input { width: auto; font-size: 16px; } }
         .floating-input-box input { width: 200px; padding: 6px; font-size: 13px; border: 1px solid #ccc; border-radius: 4px; }
         .floating-input-box button { padding: 6px 8px; font-size: 12px; border: none; border-radius: 4px; background: rgba(0,120,212,0.15); cursor: pointer; color: inherit; }
         .floating-input-box button:hover { background: rgba(0,120,212,0.3); }
@@ -684,13 +686,13 @@
         <div class="dropdown" id="settings-menu">
             <button id="menu-webgl-size" onclick="changeWebglSize()">WebGLの処理サイズ（初期値130）</button>
             <button id="menu-webgl-toggle" onclick="toggleWebglFast()">✓ WebGLの高速処理（計算・検索・文字数集計をGPUで実行）</button>
-            <button onclick="addUserJsFunctions()">関数を追加する（JSファイル）</button>
+            <button onclick="addUserJsFunctions()">関数を追加する（JS / VBAファイル）</button>
             <button onclick="removeUserJsFunctions()">関数を削除する（#の関数）</button>
             <button onclick="listUserJsFunctions()">追加した関数の一覧</button>
             <button onclick="showFontCredit()">フォントの表記</button>
         </div>
     </div>
-    <input type="file" id="userjs-file" accept=".js,.txt,text/javascript" multiple style="display:none">
+    <input type="file" id="userjs-file" accept=".js,.vba,.bas,.txt,text/javascript" multiple style="display:none">
 </div>
 
 <div class="main-container">
@@ -2251,6 +2253,300 @@
 
 </script>
 <script>
+/* ===== VBAインタプリタ（eval不使用・CSP対応） ===== */
+// VBA風サブセット用インタプリタ（eval / new Function を一切使わない）
+// CSP の 'unsafe-eval' なしで動く。使い方:
+//   const fn = compileVBA(vbaSourceText);
+//   fn(range2D, "join", ",")   // range2D は [[a],[b],[c]] のような行列
+(function (global) {
+  'use strict';
+
+  // ---------- 字句解析 ----------
+  function tokenize(line) {
+    const t = []; let i = 0;
+    while (i < line.length) {
+      const c = line[i];
+      if (c === ' ' || c === '\t' || c === '\r' || c === '\u3000') { i++; continue; }
+      if (c === "'") break;                       // コメント
+      if (c === '"') {                            // 文字列（"" は " のエスケープ）
+        let s = ''; i++;
+        while (i < line.length) {
+          if (line[i] === '"') { if (line[i + 1] === '"') { s += '"'; i += 2; continue; } break; }
+          s += line[i++];
+        }
+        i++; t.push({ k: 's', v: s }); continue;
+      }
+      const rest = line.slice(i);
+      let m = /^\d+(\.\d+)?/.exec(rest);
+      if (m) { t.push({ k: 'n', v: parseFloat(m[0]) }); i += m[0].length; continue; }
+      m = /^[\p{L}_][\p{L}\p{N}_]*/u.exec(rest);
+      if (m) { t.push({ k: 'id', v: m[0], l: m[0].toLowerCase() }); i += m[0].length; continue; }
+      m = /^(<>|<=|>=)/.exec(rest);
+      if (m) { t.push({ k: 'op', v: m[0] }); i += 2; continue; }
+      t.push({ k: 'op', v: c }); i++;
+    }
+    return t;
+  }
+
+  // ---------- 構文解析 ----------
+  function Parser(toks) { this.t = toks; this.p = 0; }
+  Parser.prototype = {
+    peek() { return this.t[this.p]; },
+    next() { return this.t[this.p++]; },
+    isKw(w) { const x = this.peek(); return x && x.k === 'id' && x.l === w; },
+    isOp(o) { const x = this.peek(); return x && x.k === 'op' && x.v === o; },
+    eatKw(w) { if (this.isKw(w)) { this.p++; return true; } return false; },
+    eatOp(o) { if (this.isOp(o)) { this.p++; return true; } return false; },
+    expectOp(o) { if (!this.eatOp(o)) throw new Error('構文エラー: "' + o + '" が必要です'); },
+    done() { return this.p >= this.t.length; },
+
+    expr() { return this.or(); },
+    or() { let l = this.and(); while (this.eatKw('or')) l = { t: 'bin', o: 'or', l, r: this.and() }; return l; },
+    and() { let l = this.not(); while (this.eatKw('and')) l = { t: 'bin', o: 'and', l, r: this.not() }; return l; },
+    not() { if (this.eatKw('not')) return { t: 'not', e: this.not() }; return this.cmp(); },
+    cmp() {
+      let l = this.cat();
+      for (;;) {
+        const x = this.peek();
+        if (x && x.k === 'op' && ['=', '<>', '<', '>', '<=', '>='].includes(x.v)) {
+          this.p++; l = { t: 'bin', o: x.v, l, r: this.cat() };
+        } else return l;
+      }
+    },
+    cat() { let l = this.add(); while (this.eatOp('&')) l = { t: 'bin', o: '&', l, r: this.add() }; return l; },
+    add() {
+      let l = this.mul();
+      for (;;) {
+        if (this.isOp('+') || this.isOp('-')) { const o = this.next().v; l = { t: 'bin', o, l, r: this.mul() }; }
+        else return l;
+      }
+    },
+    mul() {
+      let l = this.unary();
+      for (;;) {
+        if (this.isOp('*') || this.isOp('/')) { const o = this.next().v; l = { t: 'bin', o, l, r: this.unary() }; }
+        else if (this.eatKw('mod')) l = { t: 'bin', o: 'mod', l, r: this.unary() };
+        else return l;
+      }
+    },
+    unary() { if (this.eatOp('-')) return { t: 'neg', e: this.unary() }; return this.primary(); },
+    primary() {
+      const x = this.next();
+      if (!x) throw new Error('構文エラー: 式が途中で終わっています');
+      if (x.k === 'n' || x.k === 's') return { t: 'lit', v: x.v };
+      if (x.k === 'op' && x.v === '(') { const e = this.expr(); this.expectOp(')'); return e; }
+      if (x.k === 'id') {
+        if (x.l === 'true') return { t: 'lit', v: true };
+        if (x.l === 'false') return { t: 'lit', v: false };
+        let name = x.l;
+        while (this.isOp('.')) { this.p++; name += '.' + this.next().l; }   // Application.Transpose / rng.Value
+        if (this.eatOp('(')) {
+          const args = [];
+          if (!this.isOp(')')) { do { args.push(this.expr()); } while (this.eatOp(',')); }
+          this.expectOp(')');
+          return { t: 'call', n: name, a: args };
+        }
+        return { t: 'var', n: name };
+      }
+      throw new Error('構文エラー: 想定外の記号 ' + x.v);
+    }
+  };
+
+  function parseProgram(src) {
+    const lines = src.split(/\r?\n/).map(tokenize).filter(t => t.length);
+    let pos = 0;
+    const first = (ts) => (ts[0] && ts[0].k === 'id') ? ts[0].l : '';
+
+    function block(stops) {
+      const out = [];
+      while (pos < lines.length) {
+        const ts = lines[pos], w = first(ts);
+        if (stops.includes(w === 'end' ? 'end ' + (ts[1] ? ts[1].l : '') : w)) return out;
+        pos++;
+        out.push(stmt(ts, w));
+      }
+      return out;
+    }
+
+    function simple(ts) {
+      const w = first(ts);
+      if (w === 'exit') return { t: 'exit', w: ts[1].l };
+      if (w === 'redim') {
+        const p = new Parser(ts); p.next(); p.eatKw('preserve');
+        const name = p.next().l; p.expectOp('(');
+        let lo = p.expr(), hi = lo;
+        if (p.eatKw('to')) hi = p.expr();
+        p.expectOp(')');
+        return { t: 'redim', n: name, hi };
+      }
+      const p = new Parser(ts);
+      const lhs = p.primary();
+      p.expectOp('=');
+      return { t: 'assign', lhs, rhs: p.expr() };
+    }
+
+    function stmt(ts, w) {
+      if (w === 'dim') return { t: 'nop' };
+      if (w === 'if') {
+        const branches = []; let elseB = null;
+        const p = new Parser(ts); p.next();
+        let cond = p.expr(); if (!p.eatKw('then')) throw new Error('If に Then がありません');
+        if (!p.done()) return { t: 'if', br: [[cond, [simple(ts.slice(p.p))]]], el: null }; // 1行If
+        branches.push([cond, block(['elseif', 'else', 'end if'])]);
+        for (;;) {
+          const t2 = lines[pos++], w2 = first(t2);
+          if (w2 === 'end') break;
+          if (w2 === 'else') { elseB = block(['end if']); continue; }
+          const q = new Parser(t2); q.next(); const c2 = q.expr(); q.eatKw('then');
+          branches.push([c2, block(['elseif', 'else', 'end if'])]);
+        }
+        return { t: 'if', br: branches, el: elseB };
+      }
+      if (w === 'for') {
+        const p = new Parser(ts); p.next();
+        const v = p.next().l; p.expectOp('=');
+        const from = p.expr(); if (!p.eatKw('to')) throw new Error('For に To がありません');
+        const to = p.expr(); const step = p.eatKw('step') ? p.expr() : { t: 'lit', v: 1 };
+        const body = block(['next']); pos++;      // Next 行を読み飛ばす
+        return { t: 'for', v, from, to, step, body };
+      }
+      return simple(ts);
+    }
+
+    // 関数ヘッダ
+    const head = lines[pos++];
+    const hi = head.findIndex(x => x.k === 'id' && x.l === 'function');
+    const fname = head[hi + 1].l;
+    const params = []; let depth = 0, cur = [];
+    for (let i = hi + 3; i < head.length; i++) {
+      const x = head[i];
+      if (x.k === 'op' && x.v === ')' && depth === 0) { params.push(cur); break; }
+      if (x.k === 'op' && x.v === ',') { params.push(cur); cur = []; continue; }
+      cur.push(x);
+    }
+    const ps = params.filter(c => c.length).map(c => {
+      const c2 = c.filter(x => !(x.k === 'id' && ['optional', 'byval', 'byref'].includes(x.l)));
+      const eq = c2.findIndex(x => x.k === 'op' && x.v === '=');
+      return { n: c2[0].l, def: eq >= 0 ? c2[eq + 1].v : undefined };
+    });
+    const body = block(['end function']);
+    return { fname, ps, body };
+  }
+
+  // ---------- 実行 ----------
+  const eq = (a, b) => {
+    if (a == null) a = ''; if (b == null) b = '';
+    return typeof a === typeof b ? a === b : String(a) === String(b);
+  };
+  const cmpv = (a, b) => (typeof a === 'number' && typeof b === 'number') ? a - b
+    : String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
+
+  const BUILTIN = {
+    ubound: (a, d) => (d === 2 ? a[1].length - 1 : a.length - 1),
+    instr: (a, b) => String(a).indexOf(String(b)) + 1,
+    isnumeric: (x) => typeof x !== 'boolean' && x !== '' && x != null && !isNaN(Number(x)),
+    len: (x) => String(x).length,
+    mid: (s, st, n) => String(s).substr(st - 1, n === undefined ? undefined : n),
+    left: (s, n) => String(s).slice(0, n),
+    right: (s, n) => n <= 0 ? '' : String(s).slice(-n),
+    'application.transpose': (a) => a.slice(1)
+  };
+
+  function run(ast, args) {
+    const env = Object.create(null);
+    ast.ps.forEach((p, i) => { env[p.n] = args[i] === undefined ? p.def : args[i]; });
+    if (ast.ps[0]) env[ast.ps[0].n + '.value'] = args[0];
+
+    function ev(n) {
+      switch (n.t) {
+        case 'lit': return n.v;
+        case 'var': { const v = env[n.n]; return v === undefined ? '' : v; }
+        case 'neg': return -ev(n.e);
+        case 'not': return !ev(n.e);
+        case 'call': {
+          const a = n.a.map(ev);
+          if (BUILTIN[n.n]) return BUILTIN[n.n].apply(null, a);
+          const arr = env[n.n];
+          if (!Array.isArray(arr)) throw new Error('未定義の関数/配列: ' + n.n);
+          return a.length === 2 ? arr[a[0]][a[1]] : arr[a[0]];
+        }
+        case 'bin': {
+          if (n.o === 'or') return ev(n.l) || ev(n.r);
+          if (n.o === 'and') return ev(n.l) && ev(n.r);
+          const l = ev(n.l), r = ev(n.r);
+          switch (n.o) {
+            case '=': return eq(l, r);
+            case '<>': return !eq(l, r);
+            case '<': return cmpv(l, r) < 0;
+            case '>': return cmpv(l, r) > 0;
+            case '<=': return cmpv(l, r) <= 0;
+            case '>=': return cmpv(l, r) >= 0;
+            case '&': return String(l == null ? '' : l) + String(r == null ? '' : r);
+            case '+': return (typeof l === 'string' && typeof r === 'string') ? l + r : Number(l) + Number(r);
+            case '-': return Number(l) - Number(r);
+            case '*': return Number(l) * Number(r);
+            case '/': return Number(l) / Number(r);
+            case 'mod': return Number(l) % Number(r);
+          }
+        }
+      }
+      throw new Error('未対応の式');
+    }
+
+    // 戻り値: undefined=続行 / 'for' = Exit For / 'function' = Exit Function
+    function exec(list) {
+      for (const s of list) {
+        switch (s.t) {
+          case 'nop': break;
+          case 'assign':
+            if (s.lhs.t === 'var') env[s.lhs.n] = ev(s.rhs);
+            else {
+              const a = s.lhs.a.map(ev), arr = env[s.lhs.n];
+              if (a.length === 2) arr[a[0]][a[1]] = ev(s.rhs); else arr[a[0]] = ev(s.rhs);
+            }
+            break;
+          case 'redim': {
+            const hi = ev(s.hi), old = env[s.n];
+            const arr = Array.isArray(old) ? old : [];
+            arr.length = hi + 1; env[s.n] = arr; break;
+          }
+          case 'if': {
+            let hit = false;
+            for (const [c, b] of s.br) if (ev(c)) { hit = true; const r = exec(b); if (r) return r; break; }
+            if (!hit && s.el) { const r = exec(s.el); if (r) return r; }
+            break;
+          }
+          case 'for': {
+            const to = ev(s.to), st = ev(s.step);
+            for (env[s.v] = ev(s.from); st > 0 ? env[s.v] <= to : env[s.v] >= to; env[s.v] += st) {
+              const r = exec(s.body);
+              if (r === 'for') break;
+              if (r) return r;
+            }
+            break;
+          }
+          case 'exit': return s.w;
+        }
+      }
+    }
+    exec(ast.body);
+    const out = env[ast.fname];
+    return out === undefined ? '' : out;
+  }
+
+  // 0始まりの行列 → VBA風の1始まり行列
+  const toVBA = (rows) => { const d = [null]; rows.forEach(r => d.push([null].concat(r))); return d; };
+
+  global.compileVBA = function (src) {
+    const ast = parseProgram(src);
+    return function (range /* 2D配列 */, ...rest) {
+      return run(ast, [toVBA(range)].concat(rest));
+    };
+  };
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
+<script>
 /* ================= セキュリティ：XSS対策 ================= */
     // 文字列をHTMLの本文／属性に安全に埋め込む
     function esc(s) {
@@ -3604,7 +3900,7 @@
         if (!e.target.closest('.menu-bar')) {
             document.querySelectorAll('.dropdown').forEach(d => d.classList.remove('show'));
         }
-        if (!e.target.closest('#function-input-box')) {
+        if (!e.target.closest('#function-input-box') && Date.now() - fnOpenAt > 600) {
             closeFunctionInput();
         }
         if (!e.target.closest('#predictive-popup') && e.target !== memo && !memo.contains(e.target)) {
@@ -5361,7 +5657,12 @@ updateStatus();
     };
 
     /* ---- 追加関数（入れ子・計算式・選択範囲・ユーザー定義に対応） ---- */
-    let fnSelText = '', fnDepth = 0;
+    let fnSelText = '', fnDepth = 0, fnOpenAt = 0, fnRange = null;
+    let memoRange = null, memoSelText = '';   // 最後にメモ内にあったカーソル/選択（スマホでボタンを押すと選択が外れるため）
+    document.addEventListener('selectionchange', () => {
+        const sl = window.getSelection();
+        if (sl && sl.rangeCount && sl.anchorNode && memo.contains(sl.anchorNode)) { memoRange = sl.getRangeAt(0).cloneRange(); memoSelText = sl.toString(); }
+    });
     const fnNums = (t) => (String(t).match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
     const fnDate = (d) => d ? new Date(String(d).replace(/-/g, '/')) : new Date();
     const fnYmd = (d) => `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
@@ -5455,13 +5756,46 @@ updateStatus();
         while ((m = r2.exec(src))) set.add(m[1]);
         return [...set].filter(n => USERJS_NAME.test(n));
     }
+    /* ---- VBAの自作関数：.vba/.bas を eval なしで実行（CSPでも動く）。使い方: #関数名(範囲テキスト, "動作", オプション) ---- */
+    function vbaDeclName(src) {
+        const m = /^\s*(?:(?:Public|Private|Friend|Static)\s+)*Function\s+([^\s(]+)\s*\(/im.exec(src);
+        return (m && USERJS_NAME.test(m[1])) ? m[1] : null;
+    }
+    function vbaCell(x) { x = String(x); return (x.trim() !== '' && !isNaN(Number(x))) ? Number(x) : x; }
+    function makeVbaFn(src) {
+        const run = compileVBA(src);
+        return (rng, action, opt) => {
+            const cells = (Array.isArray(rng) ? rng : String(rng == null ? '' : rng).split('\n')).map(vbaCell);   // 1行=1セル
+            let out = run(cells.map(c => [c]), action, opt);
+            // ハイブリッド：VBA側が未対応(指定エラー)なら、標準の $関数（JS）に任せる
+            if (out === '指定エラー' && action !== undefined && Object.prototype.hasOwnProperty.call(FUNCTION_LIBRARY, action)) {
+                out = FUNCTION_LIBRARY[action](...cells.filter(c => c !== ''), ...((opt === undefined || opt === '') ? [] : [opt]));
+            }
+            return Array.isArray(out) ? out.join('\n') : out;   // 配列は1行1要素の文章で返す
+        };
+    }
     function buildUserJs(src, names) {
-        return new Function(src + '\n;return {' + names.map(n => JSON.stringify(n) + ':(typeof ' + n + "==='function'?" + n + ':undefined)').join(',') + '}')();
+        // evalを使わず、インラインの<script>として実行（CSPの 'unsafe-inline' で許可されている）
+        const key = '__ujs_' + Math.random().toString(36).slice(2);
+        const pick = '{' + names.map(n => JSON.stringify(n) + ':(typeof ' + n + "==='function'?" + n + ':undefined)').join(',') + '}';
+        const code = '(function(){try{window.' + key + '=(function(){' + src + '\n;return ' + pick + '})();}catch(e){window.' + key + '={__err:String(e&&e.message||e)};}})();';
+        let synErr = null;
+        const onErr = (ev) => { synErr = ev.message || '構文エラー'; ev.preventDefault(); };
+        window.addEventListener('error', onErr);
+        const el = document.createElement('script');
+        el.textContent = code;
+        try { document.head.appendChild(el); } finally { window.removeEventListener('error', onErr); el.remove(); }
+        const o = window[key]; try { delete window[key]; } catch (e) { window[key] = undefined; }
+        if (synErr) throw new Error(synErr);
+        if (!o) throw new Error('JSの実行がブロックされました（CSPの script-src に unsafe-inline が必要です）');
+        if (o.__err) throw new Error(o.__err);
+        return o;
     }
     function loadUserJs() {
         Object.keys(USER_JS_FUNCS).forEach(k => delete USER_JS_FUNCS[k]);
         userJsFiles.forEach(f => {
             try {
+                if (f.kind === 'vba') { const vf = makeVbaFn(f.src); f.names.forEach(n => { USER_JS_FUNCS[n] = vf; }); return; }
                 const o = buildUserJs(f.src, f.all || f.names);
                 f.names.forEach(n => { if (typeof o[n] === 'function') USER_JS_FUNCS[n] = o[n]; });
             } catch (e) { console.warn('自作関数の読み込みに失敗:', f.file, e); }
@@ -5483,13 +5817,35 @@ updateStatus();
             const files = [...e.target.files];
             e.target.value = '';
             for (const f of files) {
-                const src = await f.text();
+                let src;
+                const isVba = /\.(vba|bas)$/i.test(f.name);
+                if (isVba) {   // Excel由来のShift_JISにも対応
+                    const buf = await f.arrayBuffer();
+                    src = new TextDecoder('utf-8').decode(buf);
+                    if (src.includes('\uFFFD')) src = new TextDecoder('shift_jis').decode(buf);
+                } else src = await f.text();
+                if (isVba || (/\.txt$/i.test(f.name) && !/[{}]/.test(src) && vbaDeclName(src))) {
+                    const vname = vbaDeclName(src);
+                    if (!vname) { alert(f.name + ': Function の定義が見つかりませんでした\n例: Public Function 名前(rng As Range, action As String) As Variant'); continue; }
+                    if (!(await confirm(f.name + ' をVBAとして読み込みます（eval不使用のインタプリタで実行します）。\n\n見つかった関数: #' + vname))) continue;
+                    try { compileVBA(src); } catch (err) { alert(f.name + ' の読み込みに失敗しました\n' + err.message); continue; }
+                    userJsFiles.forEach(x => { x.names = x.names.filter(n => n !== vname); });
+                    userJsFiles = userJsFiles.filter(x => x.names.length);
+                    userJsFiles.push({ file: f.name, src, all: [vname], names: [vname], kind: 'vba' });
+                    saveUserJs(); loadUserJs();
+                    alert('追加しました: #' + vname + '\n使い方: #' + vname + '($sel(), "join", ",")');
+                    continue;
+                }
                 const all = jsDeclNames(src);
                 if (!all.length) { alert(f.name + ': 関数の定義が見つかりませんでした\n例: function 名前(abc){ return abc }'); continue; }
                 const ok = await confirm(f.name + ' のJavaScriptを読み込みます。\nファイルの中身はそのまま実行されます。自分で用意した信頼できるファイルだけにしてください。\n\n見つかった関数: ' + all.map(n => '#' + n).join(' '));
                 if (!ok) continue;
                 let o;
-                try { o = buildUserJs(src, all); } catch (err) { alert(f.name + ' の読み込みに失敗しました\n' + err.message); continue; }
+                try { o = buildUserJs(src, all); } catch (err) {
+                    const csp = /unsafe-eval|Content Security Policy|EvalError/i.test(String(err));
+                    alert(f.name + ' の読み込みに失敗しました\n' + (csp ? 'JSを実行できませんでした。CSPの script-src に unsafe-inline が必要です。VBA（.vba）形式なら常に動きます。' : err.message));
+                    continue;
+                }
                 const names = all.filter(n => typeof o[n] === 'function');
                 if (!names.length) { alert(f.name + ': 使える関数がありませんでした'); continue; }
                 userJsFiles.forEach(x => { x.names = x.names.filter(n => !names.includes(n)); });   // 同名は新しい方で置き換え
@@ -5587,20 +5943,30 @@ updateStatus();
     function openFunctionInput() {
         if (!currentPath.file) { alert('ファイルを選択してください'); return; }
         const sel = window.getSelection();
-        fnSelText = sel ? sel.toString() : '';
+        const live = sel && sel.rangeCount && sel.anchorNode && memo.contains(sel.anchorNode);
+        fnRange = live ? sel.getRangeAt(0).cloneRange() : memoRange;
+        fnSelText = live ? sel.toString() : memoSelText;
+        fnOpenAt = Date.now();
         const dl = document.getElementById('fn-datalist');
         if (dl) dl.innerHTML = Object.keys(FUNCTION_LIBRARY).map(n => '<option value="$' + n + '(">').join('') + Object.keys(USER_JS_FUNCS).map(n => '<option value="#' + n + '(">').join('');
         let rect = null;
-        if (sel && sel.rangeCount) {
-            const r = sel.getRangeAt(0).cloneRange();
+        if (fnRange) {
+            const r = fnRange.cloneRange();
             r.collapse(true);
             rect = r.getClientRects()[0] || r.getBoundingClientRect();
         }
         const box = document.getElementById('function-input-box');
-        const left = rect ? (rect.right + 6) : (window.innerWidth / 2 - 130);
-        const top = rect ? rect.top : (window.innerHeight / 2 - 20);
-        box.style.left = Math.min(Math.max(4, left), window.innerWidth - 330) + 'px';
-        box.style.top = Math.min(Math.max(4, top), window.innerHeight - 60) + 'px';
+        const vv = window.visualViewport, vw = vv ? vv.width : window.innerWidth, vh = vv ? vv.height : window.innerHeight;
+        if (vw <= 600) {   // スマホ：キーボードに隠れないよう、見えている画面の上端に横いっぱいで出す
+            box.style.left = '4px'; box.style.right = '4px';
+            box.style.top = ((vv ? vv.offsetTop : 0) + 8) + 'px';
+        } else {
+            const left = rect ? (rect.right + 6) : (vw / 2 - 130);
+            const top = rect ? rect.top : (vh / 2 - 20);
+            box.style.right = 'auto';
+            box.style.left = Math.min(Math.max(4, left), vw - 330) + 'px';
+            box.style.top = Math.min(Math.max(4, top), vh - 60) + 'px';
+        }
         box.classList.add('show');
         const input = document.getElementById('function-input-field');
         input.value = '$';
@@ -5622,6 +5988,8 @@ updateStatus();
         else if (typeof result === 'boolean') result = result ? 'true' : 'false';
         if (typeof result === 'string' && result === txt && !/[$#]/.test(txt)) { alert('形式が正しくありません。例: $sum(1,2,3)'); return; }
         memo.focus();
+        if (fnRange) { const s2 = window.getSelection(); s2.removeAllRanges(); s2.addRange(fnRange); }   // 縦線(カーソル)の位置へ戻す
+        fnRange = null;
         if (String(result) !== '') document.execCommand('insertText', false, String(result));
         save(); updateCharCount(); updateLineNumbers();
         closeFunctionInput();
