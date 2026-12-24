@@ -27,6 +27,16 @@ a{color:#0078d4}
 .panel .links{margin:0;padding-top:12px;border-top:1px solid #e5e5e5}
 .links a{margin-right:18px}
 
+/* ボタンを押している間は全画面表示 */
+.bar.open{position:fixed;top:0;right:0;bottom:0;left:0;display:flex;flex-direction:column}
+.bar.open .bar-in{width:100%;flex:none}
+.bar.open .panel{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;box-shadow:none;font-size:18px}
+.bar .panel h1{font-size:26px}
+.bar .panel ol{margin:0 0 12px;padding-left:1.4em}
+.bar .panel .links{margin-top:24px}
+.bar .panel button.close{display:block;margin:0 0 16px;padding:10px 28px;background:#0078d4;border-radius:8px}
+body.lock{overflow:hidden}
+
 /* 本文（白） */
 main{max-width:760px;margin:0 auto;padding:34px 18px 60px}
 .brand{display:flex;align-items:center;gap:18px;margin:0 0 16px}
@@ -51,23 +61,97 @@ footer a{margin-right:14px}
     <button type="button" data-p="dl" aria-expanded="false" aria-controls="p-dl">ダウンロード</button>
     <button type="button" data-p="trial" aria-expanded="false" aria-controls="p-trial">体験版</button>
     <button type="button" data-p="stable" aria-expanded="false" aria-controls="p-stable">通常版</button>
+    <button type="button" data-p="update" aria-expanded="false" aria-controls="p-update">アップデート</button>
   </div>
 
   <div class="panel" id="p-about" hidden><div class="panel-in">
+    <h1>noripxmemoとは</h1>
     <p>ブラウザとAndroidで使えるメモ帳です。書く・整える・渡すを、ひとつにまとめています。</p>
+    <h2>書く</h2>
+    <ul>
+      <li>左のサイドバーでフォルダとファイルに分けて整理。名前順・更新日時順・タグ順に並び替え</li>
+      <li>Markdown・HTML・Monacoエディター・ToDoリストの表示に切り替え</li>
+      <li>縦書き、ルーラー、行番号、ダークモード、フォント変更</li>
+      <li>画像、図形、グラフ（エクセル経由）の挿入</li>
+    </ul>
+    <h2>整える</h2>
+    <ul>
+      <li>検索・置換、予測変換リストの編集</li>
+      <li>文章統計・原稿用紙換算、目標文字数、行の整理、文字変換</li>
+      <li>計算して挿入、日時・和暦スタンプ、日数計算</li>
+      <li>タイマー・ポモドーロ、サイコロ・くじ・パスワード生成、エンコード変換</li>
+    </ul>
+    <h2>AI・音声</h2>
+    <ul>
+      <li>AI（Gemini）に相談。利用にはAPIキーが必要です。変更案は「適用する」を押すまで反映されません</li>
+      <li>メモの読み上げと、マイクでの音声入力</li>
+    </ul>
+    <h2>渡す・残す</h2>
+    <ul>
+      <li>テキスト・PNG画像・Markdownで書き出し</li>
+      <li>フォルダ内のメモをまとめてPDF化・印刷、メールで送信</li>
+      <li>バージョン履歴から以前の状態に復元</li>
+    </ul>
     <div class="links"><a href="#about">くわしく見る</a></div>
   </div></div>
   <div class="panel" id="p-dl" hidden><div class="panel-in">
+    <h1>ダウンロード</h1>
     <p>Android用のアプリ（APK）をダウンロードできます。</p>
+    <h2>インストール方法</h2>
+    <ol>
+      <li>ダウンロードページで「ダウンロードする」を押して、APKファイルを保存します。</li>
+      <li>ファイルを開いて「提供元不明のアプリ」の許可を求められたら、ブラウザに対して許可します。</li>
+      <li>画面の案内に従ってインストールし、ホーム画面から noripxmemo を開きます。</li>
+    </ol>
+    <p>対応：Android 7.0 以降</p>
+    <h2>アプリ版だけの機能</h2>
+    <ul>
+      <li>同じWi-Fi内でファイルを共有（モバイルデータは使えません）。送る側にQRと10桁のパスワードが出ます</li>
+      <li>ユーザー名の設定（空のままなら USER と5桁の数字になります）</li>
+    </ul>
     <div class="links"><a href="apk.html">Android版のダウンロードページ</a></div>
   </div></div>
   <div class="panel" id="p-trial" hidden><div class="panel-in">
+    <h1>体験版</h1>
     <p>開発中の新しい機能を先に試せる版です。動作が不安定なことがあります。</p>
+    <h2>使う前に</h2>
+    <ul>
+      <li>新しい機能を先に試すための版で、通常版とは中身が違うことがあります</li>
+      <li>大事なメモは、テキストなどに書き出して控えを残してください</li>
+    </ul>
+    <h2>主な機能</h2>
+    <ul>
+      <li>Markdown・HTML・Monacoエディター・ToDo・縦書き</li>
+      <li>AIチャット、読み上げ、音声入力</li>
+      <li>バージョン履歴、各種ツール</li>
+    </ul>
     <div class="links"><a href="dev.html">体験版を開く</a></div>
   </div></div>
   <div class="panel" id="p-stable" hidden><div class="panel-in">
+    <h1>通常版</h1>
     <p>ふだん使い向けの版です。インストール不要で、ブラウザですぐ使えます。</p>
+    <h2>はじめ方</h2>
+    <ul>
+      <li>「通常版を開く」を押します（インストール不要）</li>
+      <li>左のサイドバーで「＋ 新規フォルダ」を押してフォルダを作ります</li>
+      <li>フォルダの中にファイルを作って書き始めます</li>
+    </ul>
+    <h2>メニュー</h2>
+    <ul>
+      <li><b>ファイル</b>：保存、書き出し、印刷、共有、バージョン履歴、ゴミ箱</li>
+      <li><b>表示</b>：拡大・縮小、ダークモード、縦書き、フォント</li>
+      <li><b>挿入</b>：画像、図形、グラフ、Markdown書式</li>
+      <li><b>操作</b>：切り取り・貼り付け、元に戻す、検索・置換</li>
+      <li><b>ツール</b>：AI、音声、文章統計、計算、タイマー</li>
+      <li><b>設定</b>：WebGLの高速処理、自作関数の追加</li>
+    </ul>
     <div class="links"><a href="index.html">通常版を開く</a></div>
+  </div></div>
+  <div class="panel" id="p-update" hidden><div class="panel-in">
+    <h1>アップデート</h1>
+    <p>アップデート情報です。</p>
+    <h2>リンク</h2>
+    <a href="update/1.html">format_v1によるアップデート機能</a>
   </div></div>
 </header>
 
@@ -106,14 +190,22 @@ footer a{margin-right:14px}
 </script>
 <script>
 (function () {
-  var btns = [].slice.call(document.querySelectorAll('.bar button'));
-  function closeAll() { btns.forEach(function (b) { b.setAttribute('aria-expanded', 'false'); document.getElementById('p-' + b.dataset.p).hidden = true; }); }
+  var btns = [].slice.call(document.querySelectorAll('.bar button[data-p]'));
+  var bar = document.querySelector('.bar');
+  function setFull(on) { bar.classList.toggle('open', on); document.body.classList.toggle('lock', on); }
+  function closeAll() { setFull(false); btns.forEach(function (b) { b.setAttribute('aria-expanded', 'false'); document.getElementById('p-' + b.dataset.p).hidden = true; }); }
   btns.forEach(function (b) {
     b.addEventListener('click', function () {
       var open = b.getAttribute('aria-expanded') === 'true';
       closeAll();
-      if (!open) { b.setAttribute('aria-expanded', 'true'); document.getElementById('p-' + b.dataset.p).hidden = false; }
+      if (!open) { b.setAttribute('aria-expanded', 'true'); document.getElementById('p-' + b.dataset.p).hidden = false; setFull(true); }
     });
+  });
+  [].forEach.call(document.querySelectorAll('.panel-in'), function (p) {
+    var c = document.createElement('button');
+    c.type = 'button'; c.className = 'close'; c.textContent = '← 戻る';
+    c.addEventListener('click', function (e) { e.stopPropagation(); closeAll(); });
+    p.insertBefore(c, p.firstChild);
   });
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeAll(); });
   document.addEventListener('click', function (e) { if (!e.target.closest('.bar')) closeAll(); });
